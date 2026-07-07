@@ -137,5 +137,21 @@ fi
 fm_backend_tmux_kill "$TARGET" || fail "fm_backend_tmux_kill on an already-dead target must stay best-effort (never fail)"
 pass "real tmux: fm_backend_tmux_kill removes the window and is idempotent/best-effort"
 
+# --- numeric session name (regression) ---------------------------------------
+# A session named with a bare number (e.g. tmux's default "1") must still take
+# a task window. Before the "$ses:" fix, new-window read the bare number as a
+# window index and failed with "create window failed: index N in use" whenever
+# that index was already taken. Reproduce it directly: session "1" already has
+# window index 1, so an unqualified target would collide.
+NUM_SESSION="1"
+NUM_WINDOW="fm-numeric1"
+tmux new-session -d -s "$NUM_SESSION" -x 200 -y 50 \
+  || fail "real tmux: new-session for numeric name failed"
+fm_backend_tmux_create_task "$NUM_SESSION" "$NUM_WINDOW" "$HOME" \
+  || fail "fm_backend_tmux_create_task failed for a numeric session name"
+tmux list-windows -t "$NUM_SESSION:" -F '#{window_name}' | grep -qx "$NUM_WINDOW" \
+  || fail "task window is not visible in the numeric-named session"
+pass "real tmux: fm_backend_tmux_create_task lands a window in a numeric-named session"
+
 cleanup_all
 trap - EXIT
