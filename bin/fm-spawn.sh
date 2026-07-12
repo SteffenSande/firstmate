@@ -93,6 +93,8 @@ SUB_HOME_MARKER=".fm-secondmate-home"
 . "$SCRIPT_DIR/fm-config-inherit-lib.sh"
 # shellcheck source=bin/fm-backend.sh
 . "$SCRIPT_DIR/fm-backend.sh"
+# shellcheck source=bin/fm-worktree-lib.sh
+. "$SCRIPT_DIR/fm-worktree-lib.sh"
 # Skip the watcher guard when re-exec'd for one pair of a batch (FM_SPAWN_NO_GUARD is
 # set by the batch loop below), so the guard runs once for the batch, not once per pair.
 [ -n "${FM_SPAWN_NO_GUARD:-}" ] || "$FM_ROOT/bin/fm-guard.sh" || true
@@ -628,26 +630,11 @@ else
 fi
 [ -f "$BRIEF" ] || { echo "error: no brief at $BRIEF" >&2; exit 1; }
 
-# PROJ_ABS can still carry a symlinked path component (e.g. macOS's /tmp ->
-# /private/tmp) when it came from the ship/scout branch's logical `pwd` above.
-# Every backend's own current-path read (tmux's pane_current_path, herdr's
-# foreground_cwd, zellij/cmux's active pwd probe against the live shell) can
-# report the OS-level, physically-resolved cwd, so comparing it against a
-# still-symlinked PROJ_ABS can misfire both ways: false-negative (the poll
-# below never notices the pane left the project) or false-positive (the
-# isolation guard refuses a spawn that never actually tangled). Canonicalize
-# once here so every downstream comparison uses the same physical form
-# (docs/herdr-backend.md "Known gaps").
-PROJ_ABS_REAL=$(cd "$PROJ_ABS" 2>/dev/null && pwd -P) || PROJ_ABS_REAL="$PROJ_ABS"
-
-real_path_or_raw() {  # <path>
-  local path=$1 real
-  if real=$(cd "$path" 2>/dev/null && pwd -P); then
-    printf '%s\n' "$real"
-  else
-    printf '%s\n' "$path"
-  fi
-}
+# Both the worktree-discovery poll and the isolation guard resolve worktree and
+# project to their physical paths before comparing (fm_worktree_is_pool_member),
+# so a symlinked PROJ_ABS component (e.g. macOS's /tmp -> /private/tmp) or a
+# backend current-path read that reports the OS-level physical cwd can no longer
+# misfire the comparison either way (docs/herdr-backend.md "Known gaps").
 
 # Session-provider container-ensure + task creation. tmux stays exactly as P1
 # left it (same session-name / new-window sequence, see bin/backends/tmux.sh);
@@ -657,20 +644,17 @@ real_path_or_raw() {  # <path>
 # herdr-sm-spaces-k4). Both branches converge on the same $T ("target") string
 # that every downstream operation (send/capture/kill) already treats as opaque
 # per-backend routing (fm_backend_resolve_selector).
+# Backstop for the worktree-discovery poll: refuse to launch unless $WT is a
+# genuine pool worktree of the target project (fm-worktree-lib.sh). A mere
+# "distinct from the primary" test is too weak - it lets any other git repo
+# through, which is how a transient ~/.oh-my-zsh cwd once became a recorded
+# worktree=. The poll below already enforces the same predicate; this guard turns
+# any residual mis-resolution into a hard refusal instead of a silent wrong-dir
+# launch.
 validate_spawn_worktree() {  # <source> <inspect-target>
-  local source=$1 inspect_target=$2 wt_real proj_real wt_top wt_top_real
-  wt_real=
-  if ! wt_real=$(cd "$WT" 2>/dev/null && pwd -P); then
-    wt_real=
-  fi
-  proj_real=$PROJ_ABS_REAL
-  wt_top=$(git -C "$WT" rev-parse --show-toplevel 2>/dev/null || true)
-  wt_top_real=
-  if ! wt_top_real=$(cd "$wt_top" 2>/dev/null && pwd -P); then
-    wt_top_real=
-  fi
-  if [ -z "$wt_real" ] || [ -z "$wt_top_real" ] || [ "$wt_real" != "$wt_top_real" ] || [ "$wt_real" = "$proj_real" ]; then
-    echo "error: $source did not yield an isolated worktree (resolved '$WT'; worktree root '${wt_top:-none}'; primary '$PROJ_ABS'); refusing to launch to avoid tangling the primary checkout. Inspect target $inspect_target" >&2
+  local source=$1 inspect_target=$2
+  if ! fm_worktree_is_pool_member "$WT" "$PROJ_ABS"; then
+    echo "error: $source did not yield an isolated worktree of the target project's pool (resolved '$WT'; primary '$PROJ_ABS'); refusing to launch to avoid tangling the primary checkout or a stray repo. Inspect target $inspect_target" >&2
     exit 1
   fi
 }
@@ -807,20 +791,29 @@ spawn_send_key() {  # <target> <key>
 if [ "$KIND" != secondmate ] && [ "$BACKEND" != orca ]; then
   spawn_send_text_line "$T" 'treehouse get'
 
-  # Wait for the treehouse subshell: the pane's cwd moves from the project to the worktree.
-  # Compare against PROJ_ABS_REAL (physical), not PROJ_ABS: a symlinked project
-  # prefix would otherwise make the pane's OS-level cwd read differ from
-  # PROJ_ABS on the very first poll, before the pane has actually moved.
-  for _ in $(seq 1 60); do
+  # Wait for the treehouse subshell to land the pane in the task's worktree.
+  # Latch WT only once the pane's cwd is a GENUINE pool worktree of the project
+  # (fm_worktree_is_pool_member: distinct from the primary AND sharing the
+  # project's object store), never merely "not the project". A new pane can
+  # transiently report an unrelated cwd before treehouse get runs - e.g.
+  # ~/.oh-my-zsh while zsh's startup runs git there - and batch spawns widen that
+  # window; accepting the first non-project cwd would record that stray dir as the
+  # worktree. The predicate resolves $p to a physical path internally, so it is
+  # also symlink-safe against a still-logical PROJ_ABS. A pane that never lands in
+  # a genuine worktree (treehouse get failed) now times out here rather than
+  # latching whatever cwd it parked in. FM_SPAWN_WT_POLL_TRIES bounds the wait
+  # (default 60, one try per second); it is a test seam, not an operator knob.
+  wt_poll_tries=${FM_SPAWN_WT_POLL_TRIES:-60}
+  for _ in $(seq 1 "$wt_poll_tries"); do
     p=$(spawn_current_path "$T" || true)
-    if [ -n "$p" ] && [ "$(real_path_or_raw "$p")" != "$PROJ_ABS_REAL" ]; then
+    if [ -n "$p" ] && fm_worktree_is_pool_member "$p" "$PROJ_ABS"; then
       WT="$p"
       break
     fi
     sleep 1
   done
   if [ -z "$WT" ]; then
-    echo "error: treehouse get did not enter a worktree within 60s; inspect window $T" >&2
+    echo "error: treehouse get did not enter a worktree within ${wt_poll_tries}s; inspect window $T" >&2
     exit 1
   fi
 
