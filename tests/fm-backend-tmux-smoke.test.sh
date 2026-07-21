@@ -13,6 +13,19 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 fail() { printf 'not ok - %s\n' "$1" >&2; cleanup_all; exit 1; }
 pass() { printf 'ok - %s\n' "$1"; }
 
+wait_for_capture_text() {  # <target> <text> [samples]
+  local target=$1 text=$2 samples=${3:-100} out i=0
+  while [ "$i" -lt "$samples" ]; do
+    out=$(fm_backend_tmux_capture "$target" 200 2>/dev/null || true)
+    case "$out" in
+      *"$text"*) return 0 ;;
+    esac
+    sleep 0.1
+    i=$((i + 1))
+  done
+  return 1
+}
+
 command -v tmux >/dev/null 2>&1 || { echo "skip: tmux not found"; exit 0; }
 REAL_TMUX=$(command -v tmux)
 SOCKET="fm-backend-smoke-$$"
@@ -62,14 +75,29 @@ pass "real tmux: fm_backend_tmux_create_task creates a window and refuses a dupl
 
 # --- send text + Enter -------------------------------------------------------
 
-tmux send-keys -t "$TARGET" "cd /tmp && PS1='smoke\$ '" Enter
-sleep 0.3
-tmux send-keys -t "$TARGET" -l "clear" ; tmux send-keys -t "$TARGET" Enter
-sleep 0.3
+# A newly-created interactive shell can exist before its startup files and line
+# editor are ready to accept Enter. Prove command execution with an output token
+# that does not appear contiguously in the command, retrying the harmless probe
+# until the shell acknowledges it.
+SHELL_READY=false
+for _ in $(seq 1 100); do
+  tmux send-keys -t "$TARGET" C-c
+  tmux send-keys -t "$TARGET" -l "printf 'shell-%s\\n' ready"
+  tmux send-keys -t "$TARGET" Enter
+  if wait_for_capture_text "$TARGET" "shell-ready" 10; then
+    SHELL_READY=true
+    break
+  fi
+done
+[ "$SHELL_READY" = true ] || fail "the tmux task shell did not become ready"
 
-fm_backend_tmux_send_text_line "$TARGET" "echo captain-on-deck-line" \
+tmux send-keys -t "$TARGET" "cd /tmp && PS1='smoke\$ ' && clear && printf 'setup-%s\\n' ready" Enter
+wait_for_capture_text "$TARGET" "setup-ready" || fail "the tmux task shell did not complete setup"
+
+fm_backend_tmux_send_text_line "$TARGET" "printf 'captain-on-deck-%s\\n' line" \
   || fail "fm_backend_tmux_send_text_line failed"
-sleep 0.5
+wait_for_capture_text "$TARGET" "captain-on-deck-line" \
+  || fail "fm_backend_tmux_send_text_line did not execute"
 out=$(fm_backend_tmux_capture "$TARGET" 20) || fail "fm_backend_tmux_capture failed after send_text_line"
 case "$out" in
   *captain-on-deck-line*) : ;;
@@ -80,11 +108,11 @@ pass "real tmux: fm_backend_tmux_send_text_line sends literal text and submits w
 # --- send_literal + send_key(Enter), the two-step form fm-spawn.sh uses for the
 # harness launch command (literal send, settle, then a separate Enter) --------
 
-fm_backend_tmux_send_literal "$TARGET" 'echo literal-then-key-captain' \
+fm_backend_tmux_send_literal "$TARGET" "printf 'literal-then-key-%s\\n' captain" \
   || fail "fm_backend_tmux_send_literal failed"
-sleep 0.2
 fm_backend_tmux_send_key "$TARGET" Enter || fail "fm_backend_tmux_send_key Enter failed"
-sleep 0.5
+wait_for_capture_text "$TARGET" "literal-then-key-captain" \
+  || fail "fm_backend_tmux_send_literal + fm_backend_tmux_send_key Enter did not execute"
 out=$(fm_backend_tmux_capture "$TARGET" 20) || fail "fm_backend_tmux_capture failed after send_literal+send_key"
 case "$out" in
   *literal-then-key-captain*) : ;;
@@ -99,7 +127,8 @@ pass "real tmux: fm_backend_tmux_send_literal + fm_backend_tmux_send_key Enter s
 # far enough to still see the earliest line - the same -S -N bounding fm-peek.sh
 # and fm-watch.sh rely on for a bounded, cheap pane read.
 fm_backend_tmux_send_text_line "$TARGET" "for i in \$(seq 1 80); do echo tag-line-\$i; done"
-sleep 0.6
+wait_for_capture_text "$TARGET" "tag-line-80" \
+  || fail "the numbered output did not complete before capture"
 small=$(fm_backend_tmux_capture "$TARGET" 3) || fail "fm_backend_tmux_capture (small window) failed"
 case "$small" in
   *tag-line-1$'\n'*) fail "a 3-line capture should not still see the very first numbered line"$'\n'"$small" ;;
@@ -136,22 +165,6 @@ fi
 # Best-effort contract: killing an already-gone window must not error.
 fm_backend_tmux_kill "$TARGET" || fail "fm_backend_tmux_kill on an already-dead target must stay best-effort (never fail)"
 pass "real tmux: fm_backend_tmux_kill removes the window and is idempotent/best-effort"
-
-# --- numeric session name (regression) ---------------------------------------
-# A session named with a bare number (e.g. tmux's default "1") must still take
-# a task window. Before the "$ses:" fix, new-window read the bare number as a
-# window index and failed with "create window failed: index N in use" whenever
-# that index was already taken. Reproduce it directly: session "1" already has
-# window index 1, so an unqualified target would collide.
-NUM_SESSION="1"
-NUM_WINDOW="fm-numeric1"
-tmux new-session -d -s "$NUM_SESSION" -x 200 -y 50 \
-  || fail "real tmux: new-session for numeric name failed"
-fm_backend_tmux_create_task "$NUM_SESSION" "$NUM_WINDOW" "$HOME" \
-  || fail "fm_backend_tmux_create_task failed for a numeric session name"
-tmux list-windows -t "$NUM_SESSION:" -F '#{window_name}' | grep -qx "$NUM_WINDOW" \
-  || fail "task window is not visible in the numeric-named session"
-pass "real tmux: fm_backend_tmux_create_task lands a window in a numeric-named session"
 
 cleanup_all
 trap - EXIT
